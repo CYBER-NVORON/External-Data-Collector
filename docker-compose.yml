@@ -1,0 +1,163 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: edc-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-crawler}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-crawler}
+      POSTGRES_DB: ${POSTGRES_DB:-crawler}
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-crawler} -d ${POSTGRES_DB:-crawler}"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  rabbitmq:
+    image: rabbitmq:3.13-management
+    container_name: edc-rabbitmq
+    restart: unless-stopped
+    ports:
+      - "5672:5672"
+      - "15672:15672"
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  zookeeper:
+    image: confluentinc/cp-zookeeper:7.6.1
+    container_name: edc-zookeeper
+    restart: unless-stopped
+    environment:
+      ZOOKEEPER_CLIENT_PORT: 2181
+      ZOOKEEPER_TICK_TIME: 2000
+    healthcheck:
+      test: ["CMD-SHELL", "cub zk-ready localhost:2181 10 > /dev/null 2>&1"]
+      interval: 10s
+      timeout: 5s
+      retries: 15
+
+  kafka:
+    image: confluentinc/cp-kafka:7.6.1
+    container_name: edc-kafka
+    restart: unless-stopped
+    depends_on:
+      zookeeper:
+        condition: service_healthy
+    ports:
+      - "29092:29092"
+    environment:
+      KAFKA_BROKER_ID: 1
+      KAFKA_ZOOKEEPER_CONNECT: zookeeper:2181
+      KAFKA_LISTENERS: PLAINTEXT://0.0.0.0:9092,PLAINTEXT_HOST://0.0.0.0:29092
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092,PLAINTEXT_HOST://localhost:29092
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: PLAINTEXT:PLAINTEXT,PLAINTEXT_HOST:PLAINTEXT
+      KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+    healthcheck:
+      test: ["CMD-SHELL", "kafka-topics --bootstrap-server localhost:9092 --list > /dev/null 2>&1"]
+      interval: 10s
+      timeout: 5s
+      retries: 20
+
+  selenium:
+    image: selenium/standalone-chrome:latest
+    container_name: edc-selenium
+    restart: unless-stopped
+    shm_size: "2gb"
+    ports:
+      - "4444:4444"
+    healthcheck:
+      test: ["CMD-SHELL", "python -c \"import urllib.request; urllib.request.urlopen('http://localhost:4444/wd/hub/status', timeout=5)\""]
+      interval: 15s
+      timeout: 10s
+      retries: 15
+
+  api:
+    build:
+      context: .
+      dockerfile: docker/api.Dockerfile
+    container_name: edc-api
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+      kafka:
+        condition: service_healthy
+    environment:
+      POSTGRES_DSN: ${POSTGRES_DSN:-postgresql+psycopg2://crawler:crawler@postgres:5432/crawler}
+      RABBIT_URL: ${RABBIT_URL:-amqp://guest:guest@rabbitmq:5672/%2F}
+      KAFKA_BOOTSTRAP_SERVERS: ${KAFKA_BOOTSTRAP_SERVERS:-kafka:9092}
+      QUEUE_NAME: ${QUEUE_NAME:-crawler.tasks}
+      KAFKA_TOPIC_RESULTS: ${KAFKA_TOPIC_RESULTS:-crawler.results}
+      KAFKA_TOPIC_TASK_EVENTS: ${KAFKA_TOPIC_TASK_EVENTS:-crawler.task_events}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+    ports:
+      - "8000:8000"
+    command: sh -c "alembic upgrade head && uvicorn api.main:app --host 0.0.0.0 --port 8000"
+    healthcheck:
+      test: ["CMD-SHELL", "python -c \"import urllib.request; urllib.request.urlopen('http://localhost:8000/health', timeout=5)\""]
+      interval: 10s
+      timeout: 5s
+      retries: 15
+
+  selenium_worker:
+    build:
+      context: .
+      dockerfile: docker/worker.Dockerfile
+    container_name: edc-worker
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+      kafka:
+        condition: service_healthy
+      selenium:
+        condition: service_healthy
+    environment:
+      POSTGRES_DSN: ${POSTGRES_DSN:-postgresql+psycopg2://crawler:crawler@postgres:5432/crawler}
+      RABBIT_URL: ${RABBIT_URL:-amqp://guest:guest@rabbitmq:5672/%2F}
+      KAFKA_BOOTSTRAP_SERVERS: ${KAFKA_BOOTSTRAP_SERVERS:-kafka:9092}
+      QUEUE_NAME: ${QUEUE_NAME:-crawler.tasks}
+      KAFKA_TOPIC_RESULTS: ${KAFKA_TOPIC_RESULTS:-crawler.results}
+      KAFKA_TOPIC_TASK_EVENTS: ${KAFKA_TOPIC_TASK_EVENTS:-crawler.task_events}
+      SELENIUM_REMOTE_URL: ${SELENIUM_REMOTE_URL:-http://selenium:4444/wd/hub}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+      RABBIT_MAX_RETRIES: ${RABBIT_MAX_RETRIES:-3}
+      WORKER_PAGE_LOAD_WAIT_SECONDS: ${WORKER_PAGE_LOAD_WAIT_SECONDS:-2}
+    command: python -m worker.main
+
+  data_processor:
+    build:
+      context: .
+      dockerfile: docker/processor.Dockerfile
+    container_name: edc-processor
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+      kafka:
+        condition: service_healthy
+    environment:
+      POSTGRES_DSN: ${POSTGRES_DSN:-postgresql+psycopg2://crawler:crawler@postgres:5432/crawler}
+      KAFKA_BOOTSTRAP_SERVERS: ${KAFKA_BOOTSTRAP_SERVERS:-kafka:9092}
+      KAFKA_TOPIC_RESULTS: ${KAFKA_TOPIC_RESULTS:-crawler.results}
+      KAFKA_TOPIC_TASK_EVENTS: ${KAFKA_TOPIC_TASK_EVENTS:-crawler.task_events}
+      KAFKA_CONSUMER_GROUP: ${KAFKA_CONSUMER_GROUP:-crawler.processor}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+    command: python -m processor.main
+
+volumes:
+  postgres_data:
