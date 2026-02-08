@@ -51,13 +51,14 @@ docker compose up --build
 curl -X POST "http://localhost:8000/api/v1/tasks" \
   -H "Content-Type: application/json" \
   -d '{
-    "url": "https://quotes.toscrape.com/js/",
-    "parser_type": "dynamic",
-    "source_name": "quotes",
+    "url": "https://books.toscrape.com/",
+    "parser_type": "static",
+    "source_name": "books.toscrape",
     "selectors": {
-      "items": ".quote",
-      "title": ".text",
-      "link": "a"
+      "items": "article.product_pod",
+      "title": "h3 a",
+      "price": "p.price_color",
+      "link": "h3 a"
     }
   }'
 ```
